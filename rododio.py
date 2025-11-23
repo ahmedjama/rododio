@@ -17,8 +17,12 @@ import random
 import math
 import struct
 import sys
+import json
+import os
 from array import array
-from typing import List
+from typing import List, Dict, Optional, Tuple
+from dataclasses import dataclass, field
+from enum import Enum
 
 # ---------------------------
 # Basic configuration
@@ -51,10 +55,13 @@ OBSTACLE_MIN_GAP = 300
 OBSTACLE_MAX_GAP = 650
 
 STAR_SPAWN_CHANCE = 0.02  # chance per frame to spawn a star (small)
+POWERUP_SPAWN_CHANCE = 0.001  # chance per frame to spawn a flying power-up
+FLY_POWERUP_DURATION = 3.0  # seconds of flying
+FLY_SCORE_PER_SECOND = 6  # points per second while flying
 
 # Jump physics
 GRAVITY = 0.9
-JUMP_VELOCITY = -15
+JUMP_VELOCITY = -18
 
 # Sound params
 SAMPLE_RATE = 44100
@@ -108,13 +115,494 @@ collect_sound = make_tone(1050, 0.10, 0.6)
 crash_sound = make_tone(220, 0.35, 0.6)
 
 # ---------------------------
-# Game object classes
+# Day/Night Cycle System
 # ---------------------------
+
+class DayNightCycle:
+    """Manages the day/night color cycle"""
+    
+    def __init__(self, cycle_duration_frames: int):
+        self.cycle_duration = cycle_duration_frames
+        self.frame = 0
+        self.day_colors = {
+            "sky_top": (135, 206, 235),
+            "sky_bottom": (210, 235, 255),
+            "ground": (120, 200, 120),
+            "mountain": (200, 220, 240),
+            "tree": (150, 200, 150),
+            "grass": (100, 180, 100),
+        }
+        self.night_colors = {
+            "sky_top": (10, 20, 40),
+            "sky_bottom": (40, 60, 80),
+            "ground": (50, 80, 50),
+            "mountain": (100, 110, 120),
+            "tree": (80, 110, 80),
+            "grass": (70, 130, 70),
+        }
+    
+    def update(self):
+        """Advance the cycle"""
+        self.frame = (self.frame + 1) % self.cycle_duration
+    
+    def get_color(self, name: str) -> Tuple[int, int, int]:
+        """Get the interpolated color for a given element"""
+        # Calculate cycle progress (0 -> 1 -> 0)
+        progress = abs(self.frame - self.cycle_duration / 2) / (self.cycle_duration / 2)
+        # Invert so 1 is day and 0 is night
+        progress = 1.0 - progress
+        
+        start_color = self.night_colors[name]
+        end_color = self.day_colors[name]
+        
+        r = int(start_color[0] + (end_color[0] - start_color[0]) * progress)
+        g = int(start_color[1] + (end_color[1] - start_color[1]) * progress)
+        b = int(start_color[2] + (end_color[2] - start_color[2]) * progress)
+        
+        return (r, g, b)
+
+# ---------------------------
+# Enhanced Graphics System
+# ---------------------------
+
+@dataclass
+class Particle:
+    """Individual particle for visual effects"""
+    x: float
+    y: float
+    vx: float
+    vy: float
+    life: float
+    max_life: float
+    size: float
+    color: Tuple[int, int, int]
+    particle_type: str = "default"
+
+class ParticleSystem:
+    """Manages particle effects for jumps, collections, and collisions"""
+    
+    def __init__(self):
+        self.particles: List[Particle] = []
+    
+    def create_jump_particles(self, x: float, y: float):
+        """Create particles when player jumps"""
+        for _ in range(8):
+            angle = random.uniform(0, math.pi * 2)
+            speed = random.uniform(1, 3)
+            self.particles.append(Particle(
+                x=x + random.uniform(-10, 10),
+                y=y + random.uniform(-5, 5),
+                vx=math.cos(angle) * speed,
+                vy=math.sin(angle) * speed - 2,
+                life=1.0,
+                max_life=1.0,
+                size=random.uniform(2, 4),
+                color=(255, 230, 140),
+                particle_type="jump"
+            ))
+    
+    def create_collect_particles(self, x: float, y: float):
+        """Create sparkle particles when collecting stars"""
+        for _ in range(12):
+            angle = random.uniform(0, math.pi * 2)
+            speed = random.uniform(2, 5)
+            self.particles.append(Particle(
+                x=x,
+                y=y,
+                vx=math.cos(angle) * speed,
+                vy=math.sin(angle) * speed,
+                life=1.0,
+                max_life=1.0,
+                size=random.uniform(3, 6),
+                color=(255, 215, 0),
+                particle_type="collect"
+            ))
+    
+    def create_collision_particles(self, x: float, y: float):
+        """Create impact particles when hitting obstacles"""
+        for _ in range(15):
+            angle = random.uniform(0, math.pi * 2)
+            speed = random.uniform(1, 4)
+            self.particles.append(Particle(
+                x=x + random.uniform(-20, 20),
+                y=y + random.uniform(-20, 20),
+                vx=math.cos(angle) * speed,
+                vy=math.sin(angle) * speed,
+                life=1.0,
+                max_life=1.0,
+                size=random.uniform(2, 5),
+                color=(200, 100, 100),
+                particle_type="collision"
+            ))
+    
+    def update(self):
+        """Update all particles"""
+        particles_to_remove = []
+        for particle in self.particles:
+            particle.x += particle.vx
+            particle.y += particle.vy
+            particle.vy += 0.2  # gravity
+            particle.life -= 0.02
+            
+            if particle.life <= 0:
+                particles_to_remove.append(particle)
+        
+        for particle in particles_to_remove:
+            self.particles.remove(particle)
+    
+    def draw(self, surface):
+        """Draw all particles"""
+        for particle in self.particles:
+            alpha = particle.life / particle.max_life
+            size = particle.size * alpha
+            
+            if particle.particle_type == "collect":
+                # Draw sparkles for collect particles
+                points = []
+                for i in range(4):
+                    angle = i * math.pi / 2 + pygame.time.get_ticks() * 0.01
+                    px = particle.x + math.cos(angle) * size
+                    py = particle.y + math.sin(angle) * size
+                    points.append((px, py))
+                if len(points) >= 3:
+                    color = tuple(int(c * alpha) for c in particle.color)
+                    pygame.draw.polygon(surface, color, points, 1)
+            else:
+                # Draw circles for other particles
+                color = tuple(int(c * alpha) for c in particle.color)
+                pygame.draw.circle(surface, color, (int(particle.x), int(particle.y)), int(size))
+
+class BackgroundLayer:
+    """Parallax background layer for depth"""
+    
+    def __init__(self, color_name: str, elements: List[Dict], speed_factor: float):
+        self.color_name = color_name
+        self.elements = elements
+        self.speed_factor = speed_factor
+        self.time_offset = random.uniform(0, 1000)
+    
+    def update(self, scroll_speed: float):
+        """Update background element positions"""
+        for element in self.elements:
+            element['x'] -= scroll_speed * self.speed_factor
+            # Wrap around when element goes off screen
+            if element['x'] < -element['width']:
+                element['x'] = SCREEN_WIDTH + random.uniform(0, 200)
+    
+    def draw(self, surface, cycle: DayNightCycle):
+        """Draw background elements"""
+        layer_color = cycle.get_color(self.color_name)
+        for element in self.elements:
+            if element['type'] == 'mountain':
+                # Draw simple mountain triangles
+                points = [
+                    (element['x'], element['y']),
+                    (element['x'] + element['width'] // 2, element['y'] - element['height']),
+                    (element['x'] + element['width'], element['y'])
+                ]
+                pygame.draw.polygon(surface, layer_color, points)
+            elif element['type'] == 'tree':
+                # Draw simple tree shapes
+                trunk_rect = pygame.Rect(element['x'] + element['width']//3, element['y'], 
+                                        element['width']//3, element['height']//2)
+                pygame.draw.rect(surface, (101, 67, 33), trunk_rect)
+                # Tree crown
+                crown_center = (element['x'] + element['width']//2, element['y'] - element['height']//4)
+                pygame.draw.circle(surface, layer_color, crown_center, element['width']//2)
+
+class ScreenShake:
+    """Simple screen shake effect for impacts"""
+    
+    def __init__(self):
+        self.intensity = 0
+        self.duration = 0
+        self.offset_x = 0
+        self.offset_y = 0
+    
+    def trigger(self, intensity: float = 5, duration: float = 0.3):
+        """Trigger screen shake"""
+        self.intensity = intensity
+        self.duration = duration
+    
+    def update(self, dt: float):
+        """Update shake effect"""
+        if self.duration > 0:
+            self.duration -= dt
+            self.offset_x = random.uniform(-self.intensity, self.intensity) * (self.duration / 0.3)
+            self.offset_y = random.uniform(-self.intensity, self.intensity) * (self.duration / 0.3)
+        else:
+            self.offset_x = 0
+            self.offset_y = 0
+    
+    def apply_offset(self, surface):
+        """Apply shake offset to surface"""
+        if self.duration > 0:
+            return pygame.transform.translate(surface, (int(self.offset_x), int(self.offset_y)))
+        return surface
+
+# Initialize enhanced graphics systems
+particle_system = ParticleSystem()
+screen_shake = ScreenShake()
+day_night_cycle = DayNightCycle(cycle_duration_frames=3600) # 1 minute cycle
+
+# Create background layers
+background_layers = [
+    BackgroundLayer("mountain", [
+        {'type': 'mountain', 'x': random.uniform(0, SCREEN_WIDTH), 'y': GROUND_Y, 
+         'width': random.uniform(150, 250), 'height': random.uniform(80, 120)}
+        for _ in range(3)
+    ], 0.2),
+    BackgroundLayer("tree", [
+        {'type': 'tree', 'x': random.uniform(0, SCREEN_WIDTH), 'y': GROUND_Y - 20,
+         'width': random.uniform(30, 50), 'height': random.uniform(40, 60)}
+        for _ in range(5)
+    ], 0.5)
+]
+
+# Decorative elements
+flowers = []
+for _ in range(15):
+    flowers.append({
+        'x': random.uniform(0, SCREEN_WIDTH),
+        'y': GROUND_Y - random.uniform(5, 15),
+        'color': random.choice([(255, 105, 180), (255, 182, 193), (238, 130, 238)])
+    })
+
+# ---------------------------
+# Save Game System
+# ---------------------------
+
+@dataclass
+class GameState:
+    """Data structure for save game state"""
+    score: int
+    distance_score: float
+    scroll_speed: float
+    player_x: float
+    player_y: float
+    player_vy: float
+    player_jumps_used: int
+    frame_counter: int
+    timestamp: float
+    
+    def to_dict(self) -> Dict:
+        """Convert to dictionary for JSON serialization"""
+        return {
+            'score': self.score,
+            'distance_score': self.distance_score,
+            'scroll_speed': self.scroll_speed,
+            'player_x': self.player_x,
+            'player_y': self.player_y,
+            'player_vy': self.player_vy,
+            'player_jumps_used': self.player_jumps_used,
+            'frame_counter': self.frame_counter,
+            'timestamp': self.timestamp
+        }
+    
+    @classmethod
+    def from_dict(cls, data: Dict) -> 'GameState':
+        """Create from dictionary"""
+        return cls(
+            score=data['score'],
+            distance_score=data['distance_score'],
+            scroll_speed=data['scroll_speed'],
+            player_x=data['player_x'],
+            player_y=data['player_y'],
+            player_vy=data['player_vy'],
+            player_jumps_used=data.get('player_jumps_used', 0),
+            frame_counter=data['frame_counter'],
+            timestamp=data['timestamp']
+        )
+
+class SaveGame:
+    """Handles save/load operations"""
+    
+    SAVE_FILE = "rododio_save.json"
+    MAX_SAVES = 3
+    
+    @staticmethod
+    def save_game(state: GameState) -> bool:
+        """Save game state to file"""
+        try:
+            # Load existing saves
+            saves = SaveGame.load_all_saves()
+            
+            # Add new save
+            saves.append(state.to_dict())
+            
+            # Keep only the most recent saves
+            saves = saves[-SaveGame.MAX_SAVES:]
+            
+            # Write to file
+            with open(SaveGame.SAVE_FILE, 'w') as f:
+                json.dump(saves, f, indent=2)
+            
+            return True
+        except Exception as e:
+            print(f"Failed to save game: {e}")
+            return False
+    
+    @staticmethod
+    def load_all_saves() -> List[Dict]:
+        """Load all saved games"""
+        try:
+            if os.path.exists(SaveGame.SAVE_FILE):
+                with open(SaveGame.SAVE_FILE, 'r') as f:
+                    return json.load(f)
+            return []
+        except Exception as e:
+            print(f"Failed to load saves: {e}")
+            return []
+    
+    @staticmethod
+    def get_latest_save() -> Optional[GameState]:
+        """Get the most recent save"""
+        saves = SaveGame.load_all_saves()
+        if saves:
+            return GameState.from_dict(saves[-1])
+        return None
+    
+    @staticmethod
+    def clear_saves() -> bool:
+        """Clear all save files"""
+        try:
+            if os.path.exists(SaveGame.SAVE_FILE):
+                os.remove(SaveGame.SAVE_FILE)
+            return True
+        except Exception as e:
+            print(f"Failed to clear saves: {e}")
+            return False
+
+class Button:
+    """Interactive button for menus"""
+    
+    def __init__(self, x: int, y: int, width: int, height: int, text: str, font):
+        self.rect = pygame.Rect(x, y, width, height)
+        self.text = text
+        self.font = font
+        self.hovered = False
+        self.enabled = True
+        
+    def update(self, mouse_pos: Tuple[int, int]):
+        """Update button state"""
+        self.hovered = self.rect.collidepoint(mouse_pos) and self.enabled
+    
+    def draw(self, surface):
+        """Draw the button"""
+        # Button color and size based on state
+        if not self.enabled:
+            color = (150, 150, 150)
+            rect = self.rect
+        elif self.hovered:
+            color = (100, 150, 200)
+            rect = self.rect.inflate(4, 4) # Slightly larger on hover
+        else:
+            color = (80, 120, 160)
+            rect = self.rect
+        
+        # Draw button background
+        pygame.draw.rect(surface, color, rect, border_radius=8)
+        pygame.draw.rect(surface, (40, 40, 40), rect, 2, border_radius=8)
+        
+        # Draw text
+        text_color = (255, 255, 255) if self.enabled else (200, 200, 200)
+        text_surface = self.font.render(self.text, True, text_color)
+        text_rect = text_surface.get_rect(center=self.rect.center)
+        surface.blit(text_surface, text_rect)
+    
+    def is_clicked(self, mouse_pos: Tuple[int, int]) -> bool:
+        """Check if button was clicked"""
+        return self.rect.collidepoint(mouse_pos) and self.enabled
+
+# ---------------------------
+# Enhanced Game object classes
+# ---------------------------
+
+@dataclass
+class Obstacle:
+    """Simple obstacle class"""
+    x: float
+    y: float
+    speed: float
+    width: int = random.randint(30, 70)
+    height: int = random.randint(40, 90)
+    rect: pygame.Rect = field(default_factory=lambda: pygame.Rect(0,0,0,0))
+
+    def __post_init__(self):
+        self.rect = pygame.Rect(self.x, self.y - self.height, self.width, self.height)
+
+    def update(self, scroll_speed: float):
+        self.x -= scroll_speed
+        self.rect.topleft = (int(self.x), int(self.y - self.height))
+
+    def draw(self, surface):
+        pygame.draw.rect(surface, OBSTACLE_COLOR, self.rect, border_radius=5)
+
+@dataclass
+class Star:
+    """Collectible star class"""
+    x: float
+    y: float
+    speed: float
+    size: int = 15
+    collected: bool = False
+    rect: pygame.Rect = field(default_factory=lambda: pygame.Rect(0,0,0,0))
+    
+    def __post_init__(self):
+        self.rect = pygame.Rect(self.x - self.size, self.y - self.size, self.size*2, self.size*2)
+
+    def update(self, scroll_speed: float) -> bool:
+        self.x -= scroll_speed
+        self.rect.center = (int(self.x), int(self.y))
+        return not self.collected
+
+    def draw(self, surface):
+        if not self.collected:
+            # draw a simple 5-point star
+            points = []
+            for i in range(5):
+                angle = math.radians(i * 72 + 90)
+                outer_x = self.x + math.cos(angle) * self.size
+                outer_y = self.y + math.sin(angle) * self.size
+                points.append((outer_x, outer_y))
+                
+                angle += math.radians(36)
+                inner_x = self.x + math.cos(angle) * self.size * 0.5
+                inner_y = self.y + math.sin(angle) * self.size * 0.5
+                points.append((inner_x, inner_y))
+            pygame.draw.polygon(surface, STAR_COLOR, points)
+
+
+@dataclass
+class Powerup:
+    """A collectible powerup that grants temporary flying/invulnerability"""
+    x: float
+    y: float
+    speed: float
+    size: int = 18
+    rect: pygame.Rect = field(default_factory=lambda: pygame.Rect(0,0,0,0))
+
+    def __post_init__(self):
+        self.rect = pygame.Rect(self.x - self.size, self.y - self.size, self.size*2, self.size*2)
+
+    def update(self, scroll_speed: float) -> bool:
+        self.x -= scroll_speed
+        self.rect.center = (int(self.x), int(self.y))
+        return True
+
+    def draw(self, surface):
+        # Draw a glowing wing-like powerup: circle with wing marks
+        center = (int(self.x), int(self.y))
+        pygame.draw.circle(surface, (180, 230, 255), center, self.size)
+        pygame.draw.circle(surface, (255, 255, 255), center, self.size-4)
+        # simple wing strokes
+        wing_color = (140, 200, 255)
+        pygame.draw.polygon(surface, wing_color, [(self.x - self.size//2, self.y), (self.x - self.size - 4, self.y - 6), (self.x - self.size + 2, self.y + 6)])
+        pygame.draw.polygon(surface, wing_color, [(self.x + self.size//2, self.y), (self.x + self.size + 4, self.y - 6), (self.x + self.size - 2, self.y + 6)])
 
 class Player:
     """
-    Player "Rododio" is a collection of shapes represented primarily by a rectangle.
-    Label in code: Rododio
+    Enhanced Player "Rododio" with improved animations and effects
     """
     def __init__(self):
         self.width = PLAYER_WIDTH
@@ -125,181 +613,212 @@ class Player:
         self.on_ground = True
         self.color = Rododio_COLOR
         self.rect = pygame.Rect(self.x, self.y, self.width, self.height)
+        self.jump_animation_timer = 0
+        self.expression = "happy"  # happy, sad, excited
+
+        # Double-jump state
+        self.max_jumps = 2
+        self.jumps_used = 0
+        # Flying (power-up) state
+        self.fly_time_remaining = 0.0
+        self.is_flying = False
 
     def update(self):
         # physics update
         self.vy += GRAVITY
         self.y += self.vy
 
+        # flying state is handled by main loop decrementing fly_time_remaining,
+        # but keep is_flying consistent here as well
+        if self.fly_time_remaining > 0:
+            self.is_flying = True
+        else:
+            self.is_flying = False
+
         # ground collision
         if self.y >= GROUND_Y - self.height:
+            landed = not self.on_ground
             self.y = GROUND_Y - self.height
             self.vy = 0
             self.on_ground = True
+            # Reset double-jump on landing
+            if landed:
+                self.jumps_used = 0
+            # Trigger landing particles
+            if abs(self.vy) < 0.1 and self.jump_animation_timer > 0:
+                particle_system.create_jump_particles(self.x + self.width//2, self.y + self.height)
         else:
             self.on_ground = False
+
+        # Update jump animation
+        if self.jump_animation_timer > 0:
+            self.jump_animation_timer -= 1
 
         # update rect for collision detection
         self.rect.topleft = (int(self.x), int(self.y))
 
     def jump(self):
-        if self.on_ground:
-            self.vy = JUMP_VELOCITY
+        # Allow initial jump from ground or mid-air jump if jumps remain
+        if self.on_ground or self.jumps_used < self.max_jumps:
+            # Distinguish first jump vs double jump
+            if self.on_ground:
+                self.vy = JUMP_VELOCITY
+                self.jumps_used = 1
+            else:
+                # double-jump: slightly reduced force for nicer feel
+                self.vy = JUMP_VELOCITY * 0.85
+                self.jumps_used += 1
             self.on_ground = False
+            self.jump_animation_timer = 10
+            self.expression = "excited"
+            # Create jump particles (different intensity for double-jump)
+            particle_system.create_jump_particles(self.x + self.width//2, self.y + self.height)
             try:
                 jump_sound.play()
             except Exception:
                 pass
 
     def draw(self, surface):
-        # Slight color change when jumping for visual feedback
-        draw_color = Rododio_JUMP_COLOR if not self.on_ground else self.color
-
-        # Draw a stylized Rododio using basic shapes: head circle + body rectangle + legs as small rects
-        head_radius = int(self.width * 0.3)
-        head_center = (int(self.x + self.width * 0.5), int(self.y + head_radius + 4))
-        # body rect
-        body_rect = pygame.Rect(int(self.x), int(self.y + head_radius + 8), self.width, int(self.height - head_radius - 8))
-        # legs
-        leg_w = int(self.width * 0.22)
-        leg_h = int(self.height * 0.22)
-        left_leg = pygame.Rect(body_rect.left + 6, body_rect.bottom - leg_h, leg_w, leg_h)
-        right_leg = pygame.Rect(body_rect.right - leg_w - 6, body_rect.bottom - leg_h, leg_w, leg_h)
-
-        # draw
-        pygame.draw.rect(surface, draw_color, body_rect, border_radius=8)
-        pygame.draw.circle(surface, (255, 240, 210), head_center, head_radius)  # face
-        pygame.draw.rect(surface, (80, 60, 40), left_leg, border_radius=3)
-        pygame.draw.rect(surface, (80, 60, 40), right_leg, border_radius=3)
-
-        # small smile (simple)
-        smile_start = (head_center[0] - 6, head_center[1] + 4)
-        smile_end = (head_center[0] + 6, head_center[1] + 4)
-        pygame.draw.arc(surface, (150, 40, 40), (head_center[0]-8, head_center[1]-2, 16, 12), math.pi, 2*math.pi, 2)
-
-        # optional tiny name label near the character (for clarity in code)
-        # (commented out visually to keep it clean, but left in code for reference)
-        # label = font_small.render("Rododio", True, TEXT_COLOR)
-        # surface.blit(label, (self.x, self.y - 18))
-
-
-class Obstacle:
-    """
-    Simple, friendly obstacle such as bush, rock, or puddle.
-    Represented by shape and a rect for collision detection.
-    """
-    def __init__(self, x, ground_y, kind=None, speed=INITIAL_SCROLL_SPEED):
-        self.x = x
-        self.ground_y = ground_y
-        self.kind = kind if kind else random.choice(['bush', 'rock', 'puddle'])
-        self.speed = speed
-        # different sizes for variety
-        if self.kind == 'bush':
-            self.width = random.randint(40, 70)
-            self.height = random.randint(30, 46)
-        elif self.kind == 'rock':
-            self.width = random.randint(28, 48)
-            self.height = random.randint(20, 36)
-        else:  # puddle
-            self.width = random.randint(50, 90)
-            self.height = random.randint(12, 20)
-
-        self.y = ground_y - self.height
-        self.rect = pygame.Rect(self.x, self.y, self.width, self.height)
-
-    def update(self, scroll_speed):
-        self.x -= scroll_speed
-        self.rect.topleft = (int(self.x), int(self.y))
-
-    def draw(self, surface):
-        if self.kind == 'bush':
-            # draw a rounded bush (two circles + rect)
-            main_rect = pygame.Rect(int(self.x), int(self.y + self.height*0.25), self.width, int(self.height*0.75))
-            pygame.draw.rect(surface, OBSTACLE_COLOR, main_rect, border_radius=int(self.height / 2))
-            # little puffs
-            pygame.draw.circle(surface, (90, 180, 80), (int(self.x + self.width*0.25), int(self.y + 6)), int(self.height*0.35))
-            pygame.draw.circle(surface, (100, 185, 85), (int(self.x + self.width*0.6), int(self.y + 2)), int(self.height*0.4))
-        elif self.kind == 'rock':
-            # draw a rounded polygon-like rock
-            pygame.draw.ellipse(surface, (120, 120, 120), (int(self.x), int(self.y), self.width, self.height))
-        else:  # puddle
-            pygame.draw.ellipse(surface, (70, 140, 200), (int(self.x), int(self.y + self.height*0.2), self.width, int(self.height*0.6)))
-            # small ripple lines
-            pygame.draw.ellipse(surface, (100, 170, 220), (int(self.x+8), int(self.y + self.height*0.35), int(self.width*0.6), int(self.height*0.3)), 1)
-
-class Star:
-    """
-    Collectible reward: floating spinning star.
-    When collected, it plays a pleasant sound and animates (shrinks + fades).
-    """
-    def __init__(self, x, y, speed):
-        self.x = x
-        self.y = y
-        self.base_y = y
-        self.speed = speed
-        self.size = 18
-        self.angle = 0.0
-        self.collected = False
-        self.collect_timer = 0.0  # animation progress
-        self.rect = pygame.Rect(self.x - self.size // 2, self.y - self.size // 2, self.size, self.size)
-
-    def update(self, scroll_speed):
-        # Slight bobbing animation and slow spin
-        self.angle += 6.0
-        self.y = self.base_y + 6.0 * math.sin(pygame.time.get_ticks() * 0.003 + self.x * 0.01)
-        self.x -= scroll_speed
-        self.rect.topleft = (int(self.x - self.size // 2), int(self.y - self.size // 2))
-
-        # if collected, progress animation
-        if self.collected:
-            self.collect_timer += 1.0  # frames
-            # shrink and fade out over 20 frames
-            if self.collect_timer > 20:
-                # end-of-life
-                return False
-        # keep alive
-        return True
-
-    def draw(self, surface):
-        # draw a simple 5-pointed star using polygon points around center
-        sx = int(self.x)
-        sy = int(self.y)
-        r_outer = int(self.size * (1.0 - 0.03 * self.collect_timer))
-        r_inner = int(r_outer * 0.45)
-        points = []
-        for i in range(10):
-            angle = i * math.pi / 5.0 + math.radians(self.angle)
-            r = r_outer if i % 2 == 0 else r_inner
-            px = sx + int(math.cos(angle) * r)
-            py = sy + int(math.sin(angle) * r)
-            points.append((px, py))
-
-        # flicker color slightly when collected
-        if self.collected:
-            draw_color = (255, 240, 180)
+        # Choose color based on state (simple palette)
+        if self.expression == "sad":
+            body_color = (200, 150, 90)
+        elif self.expression == "excited":
+            body_color = Rododio_JUMP_COLOR
+        elif not self.on_ground:
+            body_color = Rododio_JUMP_COLOR
         else:
-            draw_color = STAR_COLOR
+            body_color = self.color
 
-        pygame.draw.polygon(surface, draw_color, points)
-        # small glow
-        pygame.draw.circle(surface, (255, 255, 200), (sx, sy), int(r_outer * 0.25), 0)
+        # Anchor everything to the player's bounding rect (self.x, self.y, width, height)
+        pad_x = 6
+        pad_bottom = 4
+
+        # Feet dimensions (stay within bounding box)
+        foot_h = max(8, int(self.height * 0.14))
+        foot_w = max(10, int((self.width - 2 * pad_x) / 2.6))
+
+        # Head size as fraction of height so it fits well
+        head_radius = int(self.height * 0.32)
+        head_cx = int(self.x + self.width * 0.5)
+        head_cy = int(self.y + head_radius)
+        head_center = (head_cx, head_cy)
+
+        # Body area: below head and above feet
+        body_top = head_cy + head_radius // 2
+        body_bottom = self.y + self.height - foot_h - pad_bottom
+        body_h = max(6, int(body_bottom - body_top))
+        body_rect = pygame.Rect(int(self.x + pad_x), int(body_top), int(self.width - 2 * pad_x), int(body_h))
+
+        # Shadow under feet (soft ellipse) — centered at bottom of bounding box
+        shadow_w = int(self.width * 0.7)
+        shadow_h = max(6, int(foot_h * 0.6))
+        shadow_x = int(self.x + (self.width - shadow_w) / 2)
+        shadow_y = int(self.y + self.height - shadow_h - 2)
+        pygame.draw.ellipse(surface, (28, 28, 28), (shadow_x, shadow_y, shadow_w, shadow_h))
+
+        # Draw body (rounded oval)
+        pygame.draw.ellipse(surface, body_color, body_rect)
+
+        # Arms — small rounded
+        arm_w = max(8, int(self.width * 0.14))
+        arm_h = max(10, int(body_rect.height * 0.45))
+        left_arm = pygame.Rect(body_rect.left - arm_w // 2, body_rect.top + 6, arm_w, arm_h)
+        right_arm = pygame.Rect(body_rect.right - arm_w // 2, body_rect.top + 6, arm_w, arm_h)
+        pygame.draw.ellipse(surface, body_color, left_arm)
+        pygame.draw.ellipse(surface, body_color, right_arm)
+
+        # Draw head with face patch
+        face_color = (255, 245, 220) if self.expression != "sad" else (240, 220, 200)
+        pygame.draw.circle(surface, face_color, head_center, head_radius)
+        pygame.draw.circle(surface, body_color, head_center, head_radius, 2)
+
+        # Ears
+        ear_r = max(3, head_radius // 5)
+        pygame.draw.circle(surface, body_color, (head_cx - head_radius + 6, head_cy - 6), ear_r)
+        pygame.draw.circle(surface, body_color, (head_cx + head_radius - 6, head_cy - 6), ear_r)
+
+        # Eyes: simple rounded pupils with highlights
+        eye_w = max(6, head_radius // 3)
+        eye_h = max(8, head_radius // 2)
+        eye_y = head_cy - 2
+        left_eye = pygame.Rect(head_cx - eye_w - 6, eye_y - eye_h // 2, eye_w, eye_h)
+        right_eye = pygame.Rect(head_cx + 6, eye_y - eye_h // 2, eye_w, eye_h)
+        pygame.draw.ellipse(surface, (30, 30, 30), left_eye)
+        pygame.draw.ellipse(surface, (30, 30, 30), right_eye)
+        # highlights
+        pygame.draw.circle(surface, (255, 255, 255), (left_eye.centerx - 2, left_eye.centery - 3), 2)
+        pygame.draw.circle(surface, (255, 255, 255), (right_eye.centerx - 2, right_eye.centery - 3), 2)
+
+        # Cheeks
+        cheek_r = max(3, head_radius // 6)
+        pygame.draw.circle(surface, (255, 180, 190), (head_cx - head_radius // 2 + 2, head_cy + 4), cheek_r)
+        pygame.draw.circle(surface, (255, 180, 190), (head_cx + head_radius // 2 - 2, head_cy + 4), cheek_r)
+
+        # Mouth
+        if self.expression == "sad":
+            pygame.draw.arc(surface, (100, 30, 30), (head_cx - 8, head_cy + 4, 16, 8), 0, math.pi, 2)
+        elif self.expression == "excited":
+            pygame.draw.arc(surface, (50, 160, 50), (head_cx - 10, head_cy, 20, 14), math.pi, 2 * math.pi, 3)
+        else:
+            pygame.draw.arc(surface, (150, 40, 40), (head_cx - 8, head_cy + 2, 16, 10), math.pi, 2 * math.pi, 2)
+
+        # Feet — placed to exactly align with the bottom of bounding box
+        left_foot = pygame.Rect(int(self.x + pad_x + 6), int(self.y + self.height - foot_h - pad_bottom), foot_w, foot_h)
+        right_foot = pygame.Rect(int(self.x + self.width - pad_x - foot_w - 6), int(self.y + self.height - foot_h - pad_bottom), foot_w, foot_h)
+        pygame.draw.ellipse(surface, (80, 60, 40), left_foot)
+        pygame.draw.ellipse(surface, (80, 60, 40), right_foot)
+
+        # Subtle jump animation: slightly raise shadow and tuck feet
+        if self.jump_animation_timer > 0:
+            # draw a lighter smaller shadow while in air
+            s_w = int(shadow_w * 0.6)
+            s_h = max(4, int(shadow_h * 0.5))
+            s_x = int(self.x + (self.width - s_w) / 2)
+            s_y = int(self.y + self.height - s_h - 6)
+            pygame.draw.ellipse(surface, (22, 22, 22), (s_x, s_y, s_w, s_h))
+
+        # Reset expression after excited state times out
+        if self.expression == "excited" and self.jump_animation_timer <= 0:
+            self.expression = "happy"
 
 # ---------------------------
 # Game state and helper functions
 # ---------------------------
 
-def draw_background(surface):
-    surface.fill(SKY_COLOR)
+def draw_gradient_sky(surface, cycle: DayNightCycle):
+    """Draws a vertical gradient for the sky"""
+    top_color = cycle.get_color("sky_top")
+    bottom_color = cycle.get_color("sky_bottom")
+    for y in range(GROUND_Y):
+        # Interpolate color
+        r = top_color[0] + (bottom_color[0] - top_color[0]) * y / GROUND_Y
+        g = top_color[1] + (bottom_color[1] - top_color[1]) * y / GROUND_Y
+        b = top_color[2] + (bottom_color[2] - top_color[2]) * y / GROUND_Y
+        pygame.draw.line(surface, (int(r), int(g), int(b)), (0, y), (SCREEN_WIDTH, y))
+
+
+def draw_background(surface, scroll_speed, cycle: DayNightCycle):
+    draw_gradient_sky(surface, cycle)
+    
+    # Update and draw parallax background layers
+    for layer in background_layers:
+        layer.update(scroll_speed)
+        layer.draw(surface, cycle)
+
     # ground
-    pygame.draw.rect(surface, GROUND_COLOR, (0, GROUND_Y, SCREEN_WIDTH, SCREEN_HEIGHT - GROUND_Y))
-    # small clouds for charm
-    t = pygame.time.get_ticks() * 0.0002
-    cloud_x = int((math.sin(t) + 1) * 100)
-    for i in range(3):
-        cx = (i * 300 + (cloud_x * (i+1) * 0.6)) % (SCREEN_WIDTH + 200) - 100
-        cy = 60 + (i * 20)
-        pygame.draw.ellipse(surface, (255, 255, 255), (cx, cy, 120, 40))
-        pygame.draw.ellipse(surface, (255, 255, 255), (cx+30, cy-10, 80, 30))
+    pygame.draw.rect(surface, cycle.get_color("ground"), (0, GROUND_Y, SCREEN_WIDTH, SCREEN_HEIGHT - GROUND_Y))
+    # a little grass detail
+    grass_color = cycle.get_color("grass")
+    for i in range(0, SCREEN_WIDTH, 20):
+        pygame.draw.line(surface, grass_color, (i, GROUND_Y), (i + 2, GROUND_Y - 5), 2)
+    
+    # Draw decorative flowers
+    for flower in flowers:
+        flower['x'] -= scroll_speed
+        if flower['x'] < -5:
+            flower['x'] = SCREEN_WIDTH + 5
+        pygame.draw.circle(surface, flower['color'], (int(flower['x']), int(flower['y'])), 3)
+        pygame.draw.circle(surface, (255, 255, 0), (int(flower['x']), int(flower['y'])), 1)
 
 
 def spawn_obstacle(last_x, current_speed):
@@ -315,20 +834,33 @@ def spawn_star(scroll_speed):
     sy = GROUND_Y - random.randint(110, 160)
     return Star(sx, sy, scroll_speed)
 
+
+def spawn_powerup(scroll_speed):
+    sx = SCREEN_WIDTH + random.randint(80, 160)
+    sy = GROUND_Y - random.randint(140, 200)
+    return Powerup(sx, sy, scroll_speed)
+
 # ---------------------------
 # Main game logic
 # ---------------------------
 def run_game():
-    # Game states: 'start', 'playing', 'gameover'
+    # Game states: 'start', 'playing', 'gameover', 'continue_menu'
     state = 'start'
     player = Player()
     obstacles: List[Obstacle] = []
     stars: List[Star] = []
+    powerups: List[Powerup] = []
     frame_counter = 0
     score = 0
     distance_score = 0.0
     scroll_speed = INITIAL_SCROLL_SPEED
-
+    lives = 3
+    fly_score_acc = 0.0
+    
+    # --- Menu Buttons ---
+    start_button = Button(SCREEN_WIDTH // 2 - 100, 280, 200, 50, "New Game", font_med)
+    continue_button = Button(SCREEN_WIDTH // 2 - 100, 340, 200, 50, "Continue", font_med)
+    
     # Seed first obstacle
     last_obstacle_x = SCREEN_WIDTH + 200
     obstacles.append(spawn_obstacle(last_obstacle_x, scroll_speed))
@@ -337,34 +869,49 @@ def run_game():
     # Start screen loop
     while True:
         if state == 'start':
-            # show start screen
+            # --- Start Screen Logic ---
+            mouse_pos = pygame.mouse.get_pos()
+            
+            # Check for saved games to enable/disable continue button
+            has_saves = bool(SaveGame.get_latest_save())
+            continue_button.enabled = has_saves
+            
+            start_button.update(mouse_pos)
+            continue_button.update(mouse_pos)
+            
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     pygame.quit()
                     sys.exit()
-                if event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_SPACE:
-                        # begin playing
+                if event.type == pygame.MOUSEBUTTONDOWN:
+                    if start_button.is_clicked(mouse_pos):
+                        # --- Start New Game ---
                         state = 'playing'
                         player = Player()
                         obstacles = []
                         stars = []
+                        powerups = []
                         frame_counter = 0
                         score = 0
                         distance_score = 0.0
                         scroll_speed = INITIAL_SCROLL_SPEED
+                        lives = 3
                         last_obstacle_x = SCREEN_WIDTH + 200
                         obstacles.append(spawn_obstacle(last_obstacle_x, scroll_speed))
                         last_obstacle_x = obstacles[-1].x
+                        SaveGame.clear_saves() # Clear old saves on new game
+                    elif continue_button.is_clicked(mouse_pos):
+                        state = 'continue_menu'
 
-            # Draw start screen
-            draw_background(screen)
+            # --- Draw Start Screen ---
+            draw_background(screen, 0, day_night_cycle) # No scroll on start screen
             title = font_big.render("Rododio's Bouncy Adventure", True, TEXT_COLOR)
-            instr = font_med.render("Press SPACE to start — Just press SPACE to jump!", True, TEXT_COLOR)
             credit = font_small.render("A cheerful parkour game for Rododio (age 6).", True, TEXT_COLOR)
             screen.blit(title, ((SCREEN_WIDTH - title.get_width()) // 2, 80))
-            screen.blit(instr, ((SCREEN_WIDTH - instr.get_width()) // 2, 160))
-            screen.blit(credit, ((SCREEN_WIDTH - credit.get_width()) // 2, 220))
+            screen.blit(credit, ((SCREEN_WIDTH - credit.get_width()) // 2, 150))
+            
+            start_button.draw(screen)
+            continue_button.draw(screen)
 
             # draw a preview of Rododio
             player_preview = Player()
@@ -402,8 +949,23 @@ def run_game():
             if random.random() < STAR_SPAWN_CHANCE:
                 stars.append(spawn_star(scroll_speed))
 
+            # spawn powerups rarely
+            if random.random() < POWERUP_SPAWN_CHANCE:
+                powerups.append(spawn_powerup(scroll_speed))
+
             # update player
             player.update()
+
+            # Update enhanced graphics systems
+            particle_system.update()
+            day_night_cycle.update()
+            dt = clock.get_time() / 1000.0
+            screen_shake.update(dt)
+            # decrement flying timer
+            if player.fly_time_remaining > 0:
+                player.fly_time_remaining = max(0.0, player.fly_time_remaining - dt)
+            # keep is_flying flag in sync
+            player.is_flying = player.fly_time_remaining > 0
 
             # update obstacles
             remove_obs = []
@@ -413,11 +975,25 @@ def run_game():
                     remove_obs.append(obs)
                 # collision detection: AABB between player.rect and obstacle.rect
                 if player.rect.colliderect(obs.rect):
+                    if player.is_flying:
+                        # While flying, pass through and destroy obstacle for safety
+                        try:
+                            collect_sound.play()
+                        except Exception:
+                            pass
+                        particle_system.create_collect_particles(obs.x + obs.width/2, obs.y - obs.height/2)
+                        score += 2
+                        remove_obs.append(obs)
+                        continue
                     # Crash -> go to gameover
                     try:
                         crash_sound.play()
                     except Exception:
                         pass
+                    # Add crash effects
+                    particle_system.create_collision_particles(player.rect.centerx, player.rect.centery)
+                    screen_shake.trigger()
+                    player.expression = "sad"
                     state = 'gameover'
                     gameover_message = f"Great run, Rododio! Your score: {score}"
                     break
@@ -441,6 +1017,9 @@ def run_game():
                         collect_sound.play()
                     except Exception:
                         pass
+                    # Add collection effects
+                    particle_system.create_collect_particles(star.rect.centerx, star.rect.centery)
+                    player.expression = "excited"
                     score += 1  # increment score for each collected star
 
                 # if star moves off-screen, remove
@@ -452,34 +1031,107 @@ def run_game():
                 except ValueError:
                     pass
 
+            # update powerups
+            remove_powerups = []
+            for pu in powerups:
+                pu.update(scroll_speed)
+                if pu.x < -50:
+                    remove_powerups.append(pu)
+                # collect powerup
+                if player.rect.colliderect(pu.rect):
+                    try:
+                        collect_sound.play()
+                    except Exception:
+                        pass
+                    # grant flying power-up (extend remaining time)
+                    player.fly_time_remaining = max(player.fly_time_remaining, 0.0) + FLY_POWERUP_DURATION
+                    player.is_flying = True
+                    particle_system.create_collect_particles(pu.x, pu.y)
+                    remove_powerups.append(pu)
+            for rp in remove_powerups:
+                try:
+                    powerups.remove(rp)
+                except ValueError:
+                    pass
+
             # slow distance-based score (optional small increment per frame)
             distance_score += scroll_speed * 0.01
             # combine both for display
             total_display_score = int(score + distance_score)
 
+            # award score while flying (accumulate fractional points)
+            if player.is_flying:
+                fly_score_acc += dt * FLY_SCORE_PER_SECOND
+                if fly_score_acc >= 1.0:
+                    add_pts = int(fly_score_acc)
+                    score += add_pts
+                    fly_score_acc -= add_pts
+            else:
+                fly_score_acc = 0.0
+
+            # --- Save game at milestones ---
+            if total_display_score > 0 and total_display_score % 50 == 0:
+                if 'last_saved_score' not in locals() or last_saved_score != total_display_score:
+                    game_state = GameState(
+                        score=score,
+                        distance_score=distance_score,
+                        scroll_speed=scroll_speed,
+                        player_x=player.x,
+                        player_y=player.y,
+                        player_vy=player.vy,
+                        player_jumps_used=player.jumps_used,
+                        frame_counter=frame_counter,
+                        timestamp=pygame.time.get_ticks() / 1000.0
+                    )
+                    SaveGame.save_game(game_state)
+                    last_saved_score = total_display_score
+                    print(f"Game saved at score {total_display_score}")
+
             # drawing
-            draw_background(screen)
+            game_surface = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
+            draw_background(game_surface, scroll_speed, day_night_cycle)
 
             # draw stars behind player (parallax)
             for star in stars:
-                star.draw(screen)
+                star.draw(game_surface)
+            # draw powerups
+            for pu in powerups:
+                pu.draw(game_surface)
+            
+            # Draw particles
+            particle_system.draw(game_surface)
 
             # draw obstacles
             for obs in obstacles:
-                obs.draw(screen)
+                obs.draw(game_surface)
 
             # draw ground marker
-            pygame.draw.line(screen, (50, 50, 50), (0, GROUND_Y), (SCREEN_WIDTH, GROUND_Y), 2)
+            pygame.draw.line(game_surface, (50, 50, 50), (0, GROUND_Y), (SCREEN_WIDTH, GROUND_Y), 2)
 
             # draw player
-            player.draw(screen)
+            player.draw(game_surface)
 
             # HUD (score & speed)
-            score_text = font_med.render(f"Score: {total_display_score}", True, TEXT_COLOR)
-            speed_text = font_small.render(f"Speed: {scroll_speed:.2f}", True, TEXT_COLOR)
-            screen.blit(score_text, (12, 12))
-            screen.blit(speed_text, (12, 46))
+            # --- Animated Score ---
+            if 'last_score' not in locals(): last_score = 0
+            score_color = TEXT_COLOR
+            if total_display_score > last_score:
+                score_color = (255, 255, 0) # Highlight on increase
+            score_text = font_med.render(f"Score: {total_display_score}", True, score_color)
+            last_score = total_display_score
 
+            speed_text = font_small.render(f"Speed", True, TEXT_COLOR)
+            game_surface.blit(score_text, (12, 12))
+            game_surface.blit(speed_text, (12, 46))
+            
+            # --- Speed Bar ---
+            speed_bar_width = (scroll_speed - INITIAL_SCROLL_SPEED) / (MAX_SCROLL_SPEED - INITIAL_SCROLL_SPEED)
+            speed_bar_width = min(1, max(0, speed_bar_width)) * 100
+            pygame.draw.rect(game_surface, (200, 200, 200), (60, 50, 100, 10))
+            pygame.draw.rect(game_surface, (255, 100, 100), (60, 50, speed_bar_width, 10))
+
+            # Apply screen shake and draw to main screen
+            screen.blit(game_surface, (screen_shake.offset_x, screen_shake.offset_y))
             pygame.display.flip()
             clock.tick(FPS)
 
@@ -490,26 +1142,101 @@ def run_game():
                 last_obstacle_x = obstacles[-1].x
 
             continue
+        
+        if state == 'continue_menu':
+            # --- Continue Menu Logic ---
+            saves = SaveGame.load_all_saves()
+            save_buttons = [
+                Button(SCREEN_WIDTH // 2 - 150, 150 + i * 60, 300, 50, 
+                       f"Score: {s['score']} - Speed: {s['scroll_speed']:.1f}", font_small)
+                for i, s in enumerate(saves)
+            ]
+            
+            mouse_pos = pygame.mouse.get_pos()
+            for btn in save_buttons:
+                btn.update(mouse_pos)
+
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    pygame.quit()
+                    sys.exit()
+                if event.type == pygame.MOUSEBUTTONDOWN:
+                    for i, btn in enumerate(save_buttons):
+                        if btn.is_clicked(mouse_pos):
+                            # --- Load selected save ---
+                            loaded_state = GameState.from_dict(saves[i])
+                            player.x = loaded_state.player_x
+                            player.y = loaded_state.player_y
+                            player.vy = loaded_state.player_vy
+                            # restore double-jump state
+                            player.jumps_used = loaded_state.player_jumps_used
+                            score = loaded_state.score
+                            distance_score = loaded_state.distance_score
+                            scroll_speed = loaded_state.scroll_speed
+                            frame_counter = loaded_state.frame_counter
+                            obstacles = [] # Will respawn naturally
+                            stars = []
+                            powerups = []
+                            last_obstacle_x = 0
+                            state = 'playing'
+            
+            # --- Draw Continue Menu ---
+            draw_background(screen, 0, day_night_cycle)
+            title = font_big.render("Continue Game", True, TEXT_COLOR)
+            screen.blit(title, ((SCREEN_WIDTH - title.get_width()) // 2, 80))
+            for btn in save_buttons:
+                btn.draw(screen)
+            
+            pygame.display.flip()
+            clock.tick(FPS)
+            continue
 
         # gameover screen
         if state == 'gameover':
-            # show final score and allow restart on SPACE
+            # --- Game Over Logic ---
+            can_continue = lives > 0 and SaveGame.get_latest_save() is not None
+            
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     pygame.quit()
                     sys.exit()
                 if event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_SPACE:
-                        # restart to start screen
-                        state = 'start'
+                        if can_continue:
+                            # --- Continue from last save ---
+                            lives -= 1
+                            latest_save = SaveGame.get_latest_save()
+                            if latest_save:
+                                player.x = latest_save.player_x
+                                player.y = latest_save.player_y
+                                player.vy = latest_save.player_vy
+                                player.jumps_used = latest_save.player_jumps_used
+                                powerups = []
+                                score = latest_save.score
+                                distance_score = latest_save.distance_score
+                                scroll_speed = latest_save.scroll_speed
+                                frame_counter = latest_save.frame_counter
+                                obstacles = []
+                                stars = []
+                                last_obstacle_x = 0
+                                state = 'playing'
+                        else:
+                            # --- Restart to start screen ---
+                            state = 'start'
 
-            draw_background(screen)
+            # --- Draw Game Over Screen ---
+            draw_background(screen, 0, day_night_cycle) # No scroll on gameover screen
             # present the final score nicely
             final_score_text = font_big.render("Great run, Rododio!", True, TEXT_COLOR)
             # use the last computed total score (score + distance_score)
             final_score_num = int(score + distance_score)
             score_line = font_med.render(f"Your score: {final_score_num}", True, TEXT_COLOR)
-            retry_line = font_small.render("Press SPACE to play again", True, TEXT_COLOR)
+            
+            if can_continue:
+                retry_line = font_small.render(f"Press SPACE to continue (Lives: {lives})", True, TEXT_COLOR)
+            else:
+                retry_line = font_small.render("Press SPACE to return to menu", True, TEXT_COLOR)
+            
             screen.blit(final_score_text, ((SCREEN_WIDTH - final_score_text.get_width()) // 2, 120))
             screen.blit(score_line, ((SCREEN_WIDTH - score_line.get_width()) // 2, 190))
             screen.blit(retry_line, ((SCREEN_WIDTH - retry_line.get_width()) // 2, 240))
